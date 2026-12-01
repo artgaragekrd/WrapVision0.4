@@ -66,7 +66,7 @@ class WrapVisionSegmentationEngine(
     }
 
     @Synchronized
-    fun infer(source: Bitmap, wholeBodyMode: Boolean, wrapColor: Int): List<DetectionMask> {
+    fun infer(source: Bitmap, wholeBodyMode: Boolean, wrapColor: Int, selectedPartClass: String? = null): List<DetectionMask> {
         val resized = Bitmap.createScaledBitmap(source, INPUT_SIZE, INPUT_SIZE, true)
         val inputValues = FloatArray(3 * INPUT_SIZE * INPUT_SIZE)
         var p = 0
@@ -117,7 +117,7 @@ class WrapVisionSegmentationEngine(
                         }
                     }
                     if (bestClass < 0 || bestScore < SCORE_THRESHOLD) continue
-                    if (!WrapVisionClassMap.shouldApplyWrap(bestClass, wholeBodyMode)) continue
+                    if (!WrapVisionClassMap.shouldApplyWrap(bestClass, wholeBodyMode, selectedPartClass)) continue
 
                     // RF-DETR boxes are normalized cx,cy,w,h. Use them as a
                     // conservative spatial guard so a mask cannot paint far outside
@@ -173,7 +173,7 @@ class WrapVisionSegmentationEngine(
         source: Bitmap,
         detections: List<DetectionMask>,
         wrapColor: Int,
-        alpha: Int = 245
+        alpha: Int = 255
     ): Bitmap {
         val width = source.width
         val height = source.height
