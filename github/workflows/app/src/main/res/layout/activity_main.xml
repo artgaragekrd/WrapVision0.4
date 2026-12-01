@@ -184,11 +184,10 @@
             app:scaleType="fillCenter" />
 
         <!-- СЛОЙ ДЛЯ МАСКИ АВТОМОБИЛЯ -->
-        <View
+        <com.wrapvision.app.WrapVisionMaskOverlay
             android:id="@+id/carMaskOverlay"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@android:color/transparent"
             android:visibility="visible"
             android:clickable="false"
             android:focusable="false" />
