@@ -173,6 +173,7 @@ class WrapVisionSegmentationEngine(
         source: Bitmap,
         detections: List<DetectionMask>,
         wrapColor: Int,
+        finish: String = "ГЛЯНЕЦ",
         alpha: Int = 255
     ): Bitmap {
         val width = source.width
@@ -193,7 +194,16 @@ class WrapVisionSegmentationEngine(
                 val luminance = (0.2126f * Color.red(original) +
                     0.7152f * Color.green(original) +
                     0.0722f * Color.blue(original)) / 255f
-                val shade = (0.38f + luminance * 0.92f).coerceIn(0.38f, 1.28f)
+                val highlight = max(0f, luminance - 0.58f)
+                val shade = when (finish) {
+                    "МАТ" -> (0.62f + luminance * 0.48f).coerceIn(0.62f, 1.05f)
+                    "САТИН" -> (0.48f + luminance * 0.72f + highlight * 0.08f).coerceIn(0.48f, 1.18f)
+                    "МЕТАЛЛИК" -> (0.40f + luminance * 0.82f + highlight * 0.28f).coerceIn(0.40f, 1.30f)
+                    "ПЕРЛАМУТР" -> (0.43f + luminance * 0.78f + highlight * 0.22f).coerceIn(0.43f, 1.28f)
+                    "ХРОМ" -> (0.30f + luminance * 1.02f + highlight * 0.42f).coerceIn(0.30f, 1.42f)
+                    "КАРБОН" -> (0.34f + luminance * 0.68f).coerceIn(0.34f, 1.05f)
+                    else -> (0.38f + luminance * 0.92f + highlight * 0.24f).coerceIn(0.38f, 1.34f)
+                }
                 pixels[i] = Color.argb(
                     a,
                     (baseR * shade).toInt().coerceIn(0, 255),
