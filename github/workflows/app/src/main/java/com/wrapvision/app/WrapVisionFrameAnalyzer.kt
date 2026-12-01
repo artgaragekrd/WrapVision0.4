@@ -100,7 +100,8 @@ class WrapVisionFrameAnalyzer(
                 val src = sourcePixels[i]
                 // Mask bitmap stores sigmoid probabilities as grayscale.
                 // Threshold only after it has been resized to source resolution.
-                if (Color.red(maskPixels[i]) < 128) {
+                // Gray 128 represents the raw mask-logit threshold of zero.
+                if (Color.red(maskPixels[i]) <= 127) {
                     output[i] = Color.TRANSPARENT
                     continue
                 }
