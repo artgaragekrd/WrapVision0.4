@@ -4,6 +4,7 @@ import android.content.Context
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import java.io.File
 import java.nio.FloatBuffer
 
@@ -44,7 +45,7 @@ class RfdetrOnnxModel(context: Context) : AutoCloseable {
             "ONNX model file is missing or empty"
         }
         session = environment.createSession(modelFile.absolutePath, OrtSession.SessionOptions())
-        val inputShape = session.inputInfo.values.firstOrNull()?.info?.shape
+        val inputShape = (session.inputInfo.values.firstOrNull()?.info as? TensorInfo)?.shape
         require(inputShape != null && inputShape.contentEquals(EXPECTED_INPUT_SHAPE)) {
             "Unexpected RF-DETR input shape: ${inputShape?.contentToString()}"
         }
