@@ -11,8 +11,8 @@ android {
         applicationId = "com.wrapvision.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.7"
+        versionCode = 8
+        versionName = "0.8"
     }
 
     compileOptions {
@@ -20,7 +20,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
+    androidResources {\n        noCompress += "onnx"\n    }\n\n    kotlinOptions {
         jvmTarget = "17"
     }
 }
