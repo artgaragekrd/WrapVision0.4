@@ -199,7 +199,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val modelDir = File(filesDir, "models").apply { mkdirs() }
                 val installedModel = File(modelDir, "wrapvision_seg_nano_fp32.onnx")
-                val bundledSize = assets.open("wrapvision_seg_nano_fp32.onnx").use { it.available().toLong() }
+                val bundledSize = assets.openFd("wrapvision_seg_nano_fp32.onnx").use { it.length }
                 if (!installedModel.isFile || installedModel.length() != bundledSize) {
                     val temp = File(modelDir, "wrapvision_seg_nano_fp32.onnx.tmp")
                     assets.open("wrapvision_seg_nano_fp32.onnx").use { input ->
