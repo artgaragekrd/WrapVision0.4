@@ -18,7 +18,11 @@ import java.nio.ByteBuffer
  */
 class WrapVisionFrameAnalyzer(
     private val model: RfdetrOnnxModel,
-    private val onResult: (String) -> Unit
+    private val classNames: List<String>,
+    private val modeProvider: () -> String,
+    private val selectedPartProvider: () -> String,
+    private val onResult: (String) -> Unit,
+    private val onMask: (Bitmap?) -> Unit
 ) : ImageAnalysis.Analyzer {
 
     @Volatile private var lastInferenceAt = 0L
@@ -37,10 +41,16 @@ class WrapVisionFrameAnalyzer(
                 try {
                     val tensor = square.toRgbNchw()
                     val inference = model.run(tensor)
-                    val summary = inference.outputs.entries.joinToString(" | ") { (name, output) ->
-                        "$name ${output.shape.contentToString()}"
+                    val decoded = WrapVisionSegmentationDecoder.decode(
+                        inference, classNames, modeProvider(), selectedPartProvider()
+                    )
+                    if (decoded != null) {
+                        onMask(decoded.mask)
+                        onResult("РАСПОЗНАНО ДЕТАЛЕЙ: ${decoded.detections} • УВЕРЕННОСТЬ: ${"%.2f".format(decoded.bestScore)}")
+                    } else {
+                        onMask(null)
+                        onResult("АВТОМОБИЛЬНЫЕ ДЕТАЛИ НЕ ОБНАРУЖЕНЫ")
                     }
-                    onResult("ОНЛАЙН • RF-DETR: $summary")
                 } finally {
                     if (square !== bitmap) square.recycle()
                 }
@@ -48,6 +58,7 @@ class WrapVisionFrameAnalyzer(
                 bitmap.recycle()
             }
         } catch (error: Exception) {
+            onMask(null)
             onResult("ОШИБКА ONNX: ${error.message ?: error.javaClass.simpleName}")
         } finally {
             image.close()
