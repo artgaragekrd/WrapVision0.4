@@ -22,7 +22,8 @@ class WrapVisionFrameAnalyzer(
     private val modeProvider: () -> String,
     private val selectedPartProvider: () -> String,
     private val onResult: (String) -> Unit,
-    private val onMask: (Bitmap?) -> Unit
+    private val onMask: (Bitmap?) -> Unit,
+    private val filmColorProvider: () -> Int
 ) : ImageAnalysis.Analyzer {
 
     @Volatile private var lastInferenceAt = 0L
@@ -45,7 +46,13 @@ class WrapVisionFrameAnalyzer(
                         inference, classNames, modeProvider(), selectedPartProvider()
                     )
                     if (decoded != null) {
-                        onMask(decoded.mask)
+                        val frameMask = Bitmap.createScaledBitmap(
+                            decoded.mask, bitmap.width, bitmap.height, true
+                        )
+                        decoded.mask.recycle()
+                        val filmOverlay = createFilmOverlay(bitmap, frameMask)
+                        frameMask.recycle()
+                        onMask(filmOverlay)
                         onResult("РАСПОЗНАНО ДЕТАЛЕЙ: ${decoded.detections} • УВЕРЕННОСТЬ: ${"%.2f".format(decoded.bestScore)}")
                     } else {
                         onMask(null)
@@ -63,6 +70,44 @@ class WrapVisionFrameAnalyzer(
         } finally {
             image.close()
         }
+    }
+
+
+    private fun createFilmOverlay(source: Bitmap, mask: Bitmap): Bitmap {
+        val width = source.width
+        val height = source.height
+        val sourcePixels = IntArray(width * height)
+        val maskPixels = IntArray(width * height)
+        source.getPixels(sourcePixels, 0, width, 0, 0, width, height)
+        mask.getPixels(maskPixels, 0, width, 0, 0, width, height)
+        val output = IntArray(width * height)
+        val target = filmColorProvider()
+        val tr = android.graphics.Color.red(target)
+        val tg = android.graphics.Color.green(target)
+        val tb = android.graphics.Color.blue(target)
+        for (i in sourcePixels.indices) {
+            val src = sourcePixels[i]
+            val active = android.graphics.Color.alpha(maskPixels[i]) > 80
+            if (!active) {
+                output[i] = android.graphics.Color.TRANSPARENT
+                continue
+            }
+            val r = android.graphics.Color.red(src)
+            val g = android.graphics.Color.green(src)
+            val b = android.graphics.Color.blue(src)
+            val luminance = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+            val shade = 0.30f + 0.90f * luminance
+            val filmR = (tr * shade).toInt().coerceIn(0, 255)
+            val filmG = (tg * shade).toInt().coerceIn(0, 255)
+            val filmB = (tb * shade).toInt().coerceIn(0, 255)
+            output[i] = android.graphics.Color.argb(
+                225,
+                (filmR * 0.86f + r * 0.14f).toInt().coerceIn(0, 255),
+                (filmG * 0.86f + g * 0.14f).toInt().coerceIn(0, 255),
+                (filmB * 0.86f + b * 0.14f).toInt().coerceIn(0, 255)
+            )
+        }
+        return Bitmap.createBitmap(output, width, height, Bitmap.Config.ARGB_8888)
     }
 
     private fun ImageProxy.toUprightBitmap(): Bitmap? {
