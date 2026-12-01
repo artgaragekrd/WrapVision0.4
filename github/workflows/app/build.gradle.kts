@@ -20,7 +20,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    androidResources {\n        noCompress += "onnx"\n    }\n\n    kotlinOptions {
+    androidResources {
+        noCompress += "onnx"
+    }
+
+    kotlinOptions {
         jvmTarget = "17"
     }
 }
