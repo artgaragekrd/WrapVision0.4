@@ -69,22 +69,18 @@ class WrapVisionSegmentationEngine(modelFile: File) : AutoCloseable {
         selectedPartClass: String? = null
     ): List<DetectionMask> {
         require(source.width > 0 && source.height > 0)
-        // Letterbox to preserve aspect ratio. Padding is ImageNet mean -> zero after normalization.
-        val scale = min(INPUT_SIZE.toFloat() / source.width, INPUT_SIZE.toFloat() / source.height)
-        val scaledWidth = (source.width * scale).toInt().coerceIn(1, INPUT_SIZE)
-        val scaledHeight = (source.height * scale).toInt().coerceIn(1, INPUT_SIZE)
-        val padLeft = (INPUT_SIZE - scaledWidth) / 2
-        val padTop = (INPUT_SIZE - scaledHeight) / 2
-        val resized = Bitmap.createScaledBitmap(source, scaledWidth, scaledHeight, true)
-        val pixels = IntArray(scaledWidth * scaledHeight)
-        resized.getPixels(pixels, 0, scaledWidth, 0, 0, scaledWidth, scaledHeight)
+        // Match RF-DETR's official ONNX preprocessing exactly:
+        // resize the complete image directly to the square model input (no letterbox).
+        // RF-DETR export inference uses resize([312, 312], antialias=false).
+        val resized = Bitmap.createScaledBitmap(source, INPUT_SIZE, INPUT_SIZE, false)
+        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
+        resized.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
         if (resized !== source) resized.recycle()
 
         val plane = INPUT_SIZE * INPUT_SIZE
         val inputValues = FloatArray(3 * plane)
-        for (y in 0 until scaledHeight) for (x in 0 until scaledWidth) {
-            val p = pixels[y * scaledWidth + x]
-            val i = (y + padTop) * INPUT_SIZE + x + padLeft
+        for (i in pixels.indices) {
+            val p = pixels[i]
             inputValues[i] = (Color.red(p) / 255f - MEAN[0]) / STD[0]
             inputValues[plane + i] = (Color.green(p) / 255f - MEAN[1]) / STD[1]
             inputValues[2 * plane + i] = (Color.blue(p) / 255f - MEAN[2]) / STD[2]
@@ -119,9 +115,16 @@ class WrapVisionSegmentationEngine(modelFile: File) : AutoCloseable {
                         .thenBy { it.query * CLASS_COUNT + it.classId }
                 )
 
-                val selected = candidates.asSequence().take(TOP_K).filter {
-                    WrapVisionClassMap.shouldApplyWrap(it.classId, wholeBodyMode, selectedPartClass)
-                }.toList()
+                // RF-DETR is NMS-free: keep its global query/class top-k.
+                // This dataset has one semantic class per physical panel, so if one
+                // query fires multiple wrap-safe classes, keep only its strongest one.
+                val selected = candidates.asSequence()
+                    .take(TOP_K)
+                    .filter { WrapVisionClassMap.shouldApplyWrap(it.classId, wholeBodyMode, selectedPartClass) }
+                    .groupBy { it.query }
+                    .values
+                    .mapNotNull { sameQuery -> sameQuery.maxByOrNull { it.score } }
+                    .sortedByDescending { it.score }
 
                 val output = ArrayList<DetectionMask>(selected.size)
                 for (candidate in selected) {
@@ -133,32 +136,29 @@ class WrapVisionSegmentationEngine(modelFile: File) : AutoCloseable {
                     val bh = boxes[bi + 3]
                     if (!cx.isFinite() || !cy.isFinite() || !bw.isFinite() || !bh.isFinite() || bw <= 0f || bh <= 0f) continue
 
-                    // Boxes are normalized cxcywh in model coordinates; invert letterbox.
-                    val left = (((cx - bw / 2f) * INPUT_SIZE - padLeft) / scale).toInt().coerceIn(0, source.width)
-                    val top = (((cy - bh / 2f) * INPUT_SIZE - padTop) / scale).toInt().coerceIn(0, source.height)
-                    val right = (((cx + bw / 2f) * INPUT_SIZE - padLeft) / scale).toInt().coerceIn(0, source.width)
-                    val bottom = (((cy + bh / 2f) * INPUT_SIZE - padTop) / scale).toInt().coerceIn(0, source.height)
+                    // Boxes are normalized cxcywh in the square-resized model frame.
+                    // Undo the independent X/Y resize to the original camera frame.
+                    val left = ((cx - bw / 2f) * source.width).toInt().coerceIn(0, source.width)
+                    val top = ((cy - bh / 2f) * source.height).toInt().coerceIn(0, source.height)
+                    val right = ((cx + bw / 2f) * source.width).toInt().coerceIn(0, source.width)
+                    val bottom = ((cy + bh / 2f) * source.height).toInt().coerceIn(0, source.height)
                     if (right <= left || bottom <= top) continue
 
-                    // IMPORTANT: RF-DETR segmentation masks are full-frame query masks.
-                    // Do NOT crop them to the predicted detection box. Sample each output
-                    // mask at its corresponding letterboxed source pixel and threshold
-                    // interpolated logits at zero, matching the model's mask postprocess.
+                    // RF-DETR masks are full-frame query masks, not box-cropped masks.
+                    // The source was resized directly to 312x312, so map source pixel
+                    // centers independently onto the 78x78 mask grid. Bilinear sampling
+                    // matches PyTorch interpolate(align_corners=false), then logit > 0.
                     val maskOffset = q * MASK_SIZE * MASK_SIZE
                     val fullMask = ByteArray(source.width * source.height)
                     var foreground = false
                     for (y in 0 until source.height) {
-                        val modelY = (y + 0.5f) * scale + padTop
-                        if (modelY < 0f || modelY >= INPUT_SIZE) continue
-                        val my = (modelY / INPUT_SIZE * MASK_SIZE - 0.5f)
+                        val my = ((y + 0.5f) * MASK_SIZE / source.height - 0.5f)
                             .coerceIn(0f, (MASK_SIZE - 1).toFloat())
                         val y0 = my.toInt()
                         val y1 = min(y0 + 1, MASK_SIZE - 1)
                         val wy = my - y0
                         for (x in 0 until source.width) {
-                            val modelX = (x + 0.5f) * scale + padLeft
-                            if (modelX < 0f || modelX >= INPUT_SIZE) continue
-                            val mx = (modelX / INPUT_SIZE * MASK_SIZE - 0.5f)
+                            val mx = ((x + 0.5f) * MASK_SIZE / source.width - 0.5f)
                                 .coerceIn(0f, (MASK_SIZE - 1).toFloat())
                             val x0 = mx.toInt()
                             val x1 = min(x0 + 1, MASK_SIZE - 1)
