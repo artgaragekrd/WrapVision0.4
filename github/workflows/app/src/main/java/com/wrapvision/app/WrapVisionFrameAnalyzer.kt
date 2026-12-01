@@ -11,6 +11,7 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import kotlin.math.max
 
 /**
  * CameraX frame -> RGB tensor -> RF-DETR ONNX inference.
