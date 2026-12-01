@@ -21,7 +21,7 @@ object WrapVisionSegmentationDecoder {
     private val paintableBodyParts = setOf(
         "back_bumper", "back_door", "back_left_door", "back_right_door",
         "front_bumper", "front_door", "front_left_door", "front_right_door",
-        "hood", "tailgate", "trunk"
+        "hood", "tailgate", "trunk", "left_mirror", "right_mirror"
     )
 
     fun decode(
@@ -106,6 +106,8 @@ object WrapVisionSegmentationDecoder {
             key.contains("двер") && key.contains("зад") && key.contains("лев") -> className == "back_left_door"
             key.contains("двер") && key.contains("зад") && key.contains("прав") -> className == "back_right_door"
             key.contains("багаж") -> className == "trunk" || className == "tailgate"
+            key.contains("зеркал") && key.contains("лев") -> className == "left_mirror"
+            key.contains("зеркал") && key.contains("прав") -> className == "right_mirror"
             else -> false
         }
     }
