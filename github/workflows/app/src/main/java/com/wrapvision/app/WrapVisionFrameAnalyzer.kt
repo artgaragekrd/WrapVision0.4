@@ -23,7 +23,8 @@ class WrapVisionFrameAnalyzer(
     private val selectedPartProvider: () -> String,
     private val onResult: (String) -> Unit,
     private val onMask: (Bitmap?) -> Unit,
-    private val filmColorProvider: () -> Int
+    private val filmColorProvider: () -> Int,
+    private val finishProvider: () -> String
 ) : ImageAnalysis.Analyzer {
 
     @Volatile private var lastInferenceAt = 0L
@@ -82,6 +83,7 @@ class WrapVisionFrameAnalyzer(
         mask.getPixels(maskPixels, 0, width, 0, 0, width, height)
         val output = IntArray(width * height)
         val target = filmColorProvider()
+        val finish = finishProvider()
         val tr = android.graphics.Color.red(target)
         val tg = android.graphics.Color.green(target)
         val tb = android.graphics.Color.blue(target)
@@ -96,15 +98,29 @@ class WrapVisionFrameAnalyzer(
             val g = android.graphics.Color.green(src)
             val b = android.graphics.Color.blue(src)
             val luminance = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
-            val shade = 0.30f + 0.90f * luminance
-            val filmR = (tr * shade).toInt().coerceIn(0, 255)
-            val filmG = (tg * shade).toInt().coerceIn(0, 255)
-            val filmB = (tb * shade).toInt().coerceIn(0, 255)
+            val shade = when (finish) {
+                "МАТ" -> 0.62f + luminance * 0.52f
+                "САТИН" -> 0.42f + luminance * 0.78f
+                "МЕТАЛЛИК" -> 0.34f + luminance * 0.96f
+                "ПЕРЛАМУТР" -> 0.40f + luminance * 0.90f
+                "ХРОМ" -> 0.22f + luminance * 1.18f
+                "КАРБОН" -> 0.52f + luminance * 0.48f
+                else -> 0.30f + luminance * 0.90f
+            }
+            val highlight = when (finish) {
+                "ГЛЯНЕЦ", "ХРОМ" -> max(0f, luminance - 0.68f) * 0.24f
+                "МЕТАЛЛИК", "ПЕРЛАМУТР" -> max(0f, luminance - 0.55f) * 0.13f
+                else -> 0f
+            }
+            val filmR = (tr * shade + 255f * highlight).toInt().coerceIn(0, 255)
+            val filmG = (tg * shade + 255f * highlight).toInt().coerceIn(0, 255)
+            val filmB = (tb * shade + 255f * highlight).toInt().coerceIn(0, 255)
+            val sourceMix = if (finish == "МАТ") 0.08f else 0.14f
             output[i] = android.graphics.Color.argb(
                 225,
-                (filmR * 0.86f + r * 0.14f).toInt().coerceIn(0, 255),
-                (filmG * 0.86f + g * 0.14f).toInt().coerceIn(0, 255),
-                (filmB * 0.86f + b * 0.14f).toInt().coerceIn(0, 255)
+                (filmR * (1f - sourceMix) + r * sourceMix).toInt().coerceIn(0, 255),
+                (filmG * (1f - sourceMix) + g * sourceMix).toInt().coerceIn(0, 255),
+                (filmB * (1f - sourceMix) + b * sourceMix).toInt().coerceIn(0, 255)
             )
         }
         return Bitmap.createBitmap(output, width, height, Bitmap.Config.ARGB_8888)
