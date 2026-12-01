@@ -179,16 +179,33 @@ class MainActivity : AppCompatActivity() {
 
         updateModeButtons()
 
-        // Автоматически открываем уже установленную модель при следующем запуске.
+        // Модель уже встроена в APK. При первом запуске копируем её во внутреннее хранилище.
         analysisExecutor.execute {
-            val installedModel = File(filesDir, "models/wrapvision_seg_nano_fp32.onnx")
-            if (installedModel.isFile && segmentationEngine == null) {
-                try {
-                    segmentationEngine = WrapVisionSegmentationEngine(installedModel)
-                } catch (_: Exception) {
-                    runOnUiThread {
-                        Toast.makeText(this, "Не удалось открыть сохранённую модель. Загрузите её заново.", Toast.LENGTH_LONG).show()
+            try {
+                val modelDir = File(filesDir, "models").apply { mkdirs() }
+                val installedModel = File(modelDir, "wrapvision_seg_nano_fp32.onnx")
+                val bundledSize = assets.open("wrapvision_seg_nano_fp32.onnx").use { it.available().toLong() }
+                if (!installedModel.isFile || installedModel.length() != bundledSize) {
+                    val temp = File(modelDir, "wrapvision_seg_nano_fp32.onnx.tmp")
+                    assets.open("wrapvision_seg_nano_fp32.onnx").use { input ->
+                        temp.outputStream().buffered().use { output -> input.copyTo(output) }
                     }
+                    check(temp.length() == bundledSize) { "Размер встроенной ONNX-модели не совпадает" }
+                    if (installedModel.exists()) installedModel.delete()
+                    check(temp.renameTo(installedModel)) { "Не удалось установить встроенную модель" }
+                }
+                val loaded = WrapVisionSegmentationEngine(installedModel)
+                segmentationEngine = loaded
+                runOnUiThread {
+                    Toast.makeText(this, "Модель WrapVision готова к работе", Toast.LENGTH_SHORT).show()
+                    if (cameraScreen.visibility == View.VISIBLE) {
+                        cameraProvider?.unbindAll()
+                        openCamera()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Ошибка запуска встроенной модели: " + e.message, Toast.LENGTH_LONG).show()
                 }
             }
         }
