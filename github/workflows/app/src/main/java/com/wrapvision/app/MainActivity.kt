@@ -16,6 +16,7 @@ import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -39,6 +40,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var bodyModeButton: Button
     private lateinit var partsModeButton: Button
+    private lateinit var finishButton: Button
+    private lateinit var modeStatus: TextView
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var segmentationEngine: WrapVisionSegmentationEngine? = null
@@ -47,6 +50,9 @@ class MainActivity : AppCompatActivity() {
     private var selectedColor: Int = Color.rgb(40, 45, 55)
     private var selectedColorCode = "ЦВЕТ НЕ ВЫБРАН"
     private var selectedMode = "body"
+    private var selectedPartClass: String? = null
+    private var selectedPartLabel = "Все панели"
+    private var selectedFinish = "ГЛЯНЕЦ"
 
     private val cameraPermission =
         registerForActivityResult(
@@ -94,6 +100,8 @@ class MainActivity : AppCompatActivity() {
 
         bodyModeButton = findViewById(R.id.bodyModeButton)
         partsModeButton = findViewById(R.id.partsModeButton)
+        finishButton = findViewById(R.id.finishButton)
+        modeStatus = findViewById(R.id.modeStatus)
 
         // ЕДИНЫЙ СТИЛЬ DARK NEON STUDIO
 
@@ -115,6 +123,7 @@ class MainActivity : AppCompatActivity() {
         applyNeonButtonStyle(projectsButton)
         applyNeonButtonStyle(bodyModeButton)
         applyNeonButtonStyle(partsModeButton)
+        applyNeonButtonStyle(finishButton)
         applyNeonButtonStyle(backHomeButton)
         applyNeonButtonStyle(loadModelButton)
 
@@ -175,9 +184,13 @@ class MainActivity : AppCompatActivity() {
         partsModeButton.setOnClickListener {
             selectedMode = "parts"
             updateModeButtons()
+            showPartsPicker()
         }
 
+        finishButton.setOnClickListener { showFinishPicker() }
+
         updateModeButtons()
+        updateFinishButton()
 
         // Модель уже встроена в APK. При первом запуске копируем её во внутреннее хранилище.
         analysisExecutor.execute {
@@ -277,8 +290,59 @@ class MainActivity : AppCompatActivity() {
     // ПЕРЕКЛЮЧЕНИЕ РЕЖИМОВ
 
     private fun updateModeButtons() {
-        bodyModeButton.isSelected = selectedMode == "body"
-        partsModeButton.isSelected = selectedMode == "parts"
+        val body = selectedMode == "body"
+        bodyModeButton.isSelected = body
+        partsModeButton.isSelected = !body
+        bodyModeButton.setBackgroundResource(if (body) R.drawable.bg_button_selected else R.drawable.bg_button_secondary)
+        partsModeButton.setBackgroundResource(if (!body) R.drawable.bg_button_selected else R.drawable.bg_button_secondary)
+        bodyModeButton.backgroundTintList = null
+        partsModeButton.backgroundTintList = null
+        modeStatus.text = if (body) "РЕЖИМ: ВЕСЬ КУЗОВ" else "РЕЖИМ: $selectedPartLabel"
+    }
+
+    private fun updateFinishButton() {
+        finishButton.text = "ПОКРЫТИЕ: $selectedFinish"
+    }
+
+    private fun showPartsPicker() {
+        val labels = arrayOf(
+            "Все окрашиваемые панели", "Капот", "Передний бампер",
+            "Задний бампер", "Передняя дверь", "Задняя дверь",
+            "Левая передняя дверь", "Правая передняя дверь",
+            "Левая задняя дверь", "Правая задняя дверь",
+            "Левое зеркало", "Правое зеркало", "Крышка багажника", "Задняя дверь багажника"
+        )
+        val classes = arrayOf(
+            null, "hood", "front_bumper", "back_bumper", "front_door", "back_door",
+            "front_left_door", "front_right_door", "back_left_door", "back_right_door",
+            "left_mirror", "right_mirror", "trunk", "tailgate"
+        )
+        val current = classes.indexOf(selectedPartClass).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("ВЫБЕРИТЕ ДЕТАЛЬ")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                selectedPartClass = classes[which]
+                selectedPartLabel = labels[which]
+                selectedMode = "parts"
+                updateModeButtons()
+                dialog.dismiss()
+            }
+            .setNegativeButton("ОТМЕНА", null)
+            .show()
+    }
+
+    private fun showFinishPicker() {
+        val finishes = arrayOf("ГЛЯНЕЦ", "МАТ", "САТИН", "МЕТАЛЛИК", "ПЕРЛАМУТР", "ХРОМ", "КАРБОН")
+        val current = finishes.indexOf(selectedFinish).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("ТИП ВИНИЛОВОЙ ПЛЁНКИ")
+            .setSingleChoiceItems(finishes, current) { dialog, which ->
+                selectedFinish = finishes[which]
+                updateFinishButton()
+                dialog.dismiss()
+            }
+            .setNegativeButton("ОТМЕНА", null)
+            .show()
     }
 
     // ПРОВЕРКА РАЗРЕШЕНИЯ КАМЕРЫ
@@ -323,6 +387,7 @@ class MainActivity : AppCompatActivity() {
                         engine = engine,
                         executor = analysisExecutor,
                         isWholeBodyMode = { selectedMode == "body" },
+                        selectedPartClass = { selectedPartClass },
                         selectedWrapColor = { selectedColor },
                         onMaskReady = { bitmap ->
                             runOnUiThread {
