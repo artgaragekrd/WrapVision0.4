@@ -278,6 +278,31 @@
 
             </LinearLayout>
 
+            <TextView
+                android:id="@+id/modeStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="РЕЖИМ: ВЕСЬ КУЗОВ"
+                android:textColor="#35C5FF"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:letterSpacing="0.06" />
+
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/finishButton"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="9dp"
+                android:text="ПОКРЫТИЕ: ГЛЯНЕЦ"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:background="@drawable/bg_button_secondary"
+                android:backgroundTint="@null"
+                android:insetTop="0dp"
+                android:insetBottom="0dp" />
+
             <androidx.appcompat.widget.AppCompatButton
                 android:id="@+id/loadModelButton"
                 android:layout_width="match_parent"
