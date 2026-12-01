@@ -176,6 +176,8 @@ class MainActivity : AppCompatActivity() {
 
         bodyModeButton.setOnClickListener {
             selectedMode = "body"
+            selectedPartClass = null
+            selectedPartLabel = "Все панели"
             updateModeButtons()
         }
 
@@ -389,6 +391,7 @@ class MainActivity : AppCompatActivity() {
                         isWholeBodyMode = { selectedMode == "body" },
                         selectedPartClass = { selectedPartClass },
                         selectedWrapColor = { selectedColor },
+                        selectedFinish = { selectedFinish },
                         onMaskReady = { bitmap ->
                             runOnUiThread {
                                 if (cameraScreen.visibility == View.VISIBLE) maskOverlay.setOverlay(bitmap)
