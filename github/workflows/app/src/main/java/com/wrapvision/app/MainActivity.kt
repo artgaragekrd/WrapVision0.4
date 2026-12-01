@@ -253,7 +253,8 @@ class MainActivity : AppCompatActivity() {
                                     else bitmap?.recycle()
                                 }
                             },
-                            filmColorProvider = { selectedColor }
+                            filmColorProvider = { selectedColor },
+                            finishProvider = { selectedFinish }
                         )
                         analysis.setAnalyzer(executor, analyzer)
                         runOnUiThread {
