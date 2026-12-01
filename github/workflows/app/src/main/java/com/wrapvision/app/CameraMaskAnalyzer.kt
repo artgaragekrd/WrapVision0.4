@@ -20,6 +20,7 @@ class CameraMaskAnalyzer(
     private val isWholeBodyMode: () -> Boolean,
     private val selectedPartClass: () -> String?,
     private val selectedWrapColor: () -> Int,
+    private val selectedFinish: () -> String,
     private val onMaskReady: (Bitmap?) -> Unit
 ) : ImageAnalysis.Analyzer {
 
@@ -40,7 +41,7 @@ class CameraMaskAnalyzer(
                     selectedPartClass()
                 )
                 val overlay = engine.renderOverlay(
-                    upright, masks, selectedWrapColor()
+                    upright, masks, selectedWrapColor(), selectedFinish()
                 )
                 onMaskReady(overlay)
             } finally {
