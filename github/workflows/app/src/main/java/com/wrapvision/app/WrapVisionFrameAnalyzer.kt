@@ -2,6 +2,7 @@ package com.wrapvision.app
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
@@ -10,12 +11,12 @@ import android.os.SystemClock
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
 import kotlin.math.max
 
 /**
- * CameraX frame -> RGB tensor -> RF-DETR ONNX inference.
- * Analysis is throttled so inference does not queue stale camera frames.
+ * CameraX frame -> RF-DETR-compatible RGB tensor -> ONNX inference.
+ * Keeps the framework preprocessing contract: direct bilinear resize to
+ * 312x312, RGB [0,1], then ImageNet mean/std normalization.
  */
 class WrapVisionFrameAnalyzer(
     private val model: RfdetrOnnxModel,
@@ -42,20 +43,20 @@ class WrapVisionFrameAnalyzer(
                     bitmap, RfdetrOnnxModel.INPUT_SIZE, RfdetrOnnxModel.INPUT_SIZE, true
                 )
                 try {
-                    val tensor = square.toRgbNchw()
-                    val inference = model.run(tensor)
+                    val inference = model.run(square.toRgbNchw())
                     val decoded = WrapVisionSegmentationDecoder.decode(
                         inference, classNames, modeProvider(), selectedPartProvider()
                     )
                     if (decoded != null) {
-                        val frameMask = Bitmap.createScaledBitmap(
-                            decoded.mask, bitmap.width, bitmap.height, true
+                        try {
+                            val filmOverlay = createFilmOverlay(bitmap, decoded.mask)
+                            onMask(filmOverlay)
+                        } finally {
+                            decoded.mask.recycle()
+                        }
+                        onResult(
+                            "РАСПОЗНАНО ДЕТАЛЕЙ: ${decoded.detections} • УВЕРЕННОСТЬ: ${"%.2f".format(decoded.bestScore)}"
                         )
-                        decoded.mask.recycle()
-                        val filmOverlay = createFilmOverlay(bitmap, frameMask)
-                        frameMask.recycle()
-                        onMask(filmOverlay)
-                        onResult("РАСПОЗНАНО ДЕТАЛЕЙ: ${decoded.detections} • УВЕРЕННОСТЬ: ${"%.2f".format(decoded.bestScore)}")
                     } else {
                         onMask(null)
                         onResult("АВТОМОБИЛЬНЫЕ ДЕТАЛИ НЕ ОБНАРУЖЕНЫ")
@@ -74,57 +75,70 @@ class WrapVisionFrameAnalyzer(
         }
     }
 
-
-    private fun createFilmOverlay(source: Bitmap, mask: Bitmap): Bitmap {
+    /**
+     * Upscale mask probabilities with bilinear filtering first, then apply
+     * RF-DETR's 0-logit threshold. This avoids jagged enlarged 78x78 masks.
+     */
+    private fun createFilmOverlay(source: Bitmap, lowResolutionMask: Bitmap): Bitmap {
         val width = source.width
         val height = source.height
-        val sourcePixels = IntArray(width * height)
-        val maskPixels = IntArray(width * height)
-        source.getPixels(sourcePixels, 0, width, 0, 0, width, height)
-        mask.getPixels(maskPixels, 0, width, 0, 0, width, height)
-        val output = IntArray(width * height)
-        val target = filmColorProvider()
-        val finish = finishProvider()
-        val tr = android.graphics.Color.red(target)
-        val tg = android.graphics.Color.green(target)
-        val tb = android.graphics.Color.blue(target)
-        for (i in sourcePixels.indices) {
-            val src = sourcePixels[i]
-            val active = android.graphics.Color.alpha(maskPixels[i]) > 80
-            if (!active) {
-                output[i] = android.graphics.Color.TRANSPARENT
-                continue
+        val scaledMask = Bitmap.createScaledBitmap(lowResolutionMask, width, height, true)
+        try {
+            val sourcePixels = IntArray(width * height)
+            val maskPixels = IntArray(width * height)
+            source.getPixels(sourcePixels, 0, width, 0, 0, width, height)
+            scaledMask.getPixels(maskPixels, 0, width, 0, 0, width, height)
+            val output = IntArray(width * height)
+
+            val target = filmColorProvider()
+            val finish = finishProvider()
+            val tr = Color.red(target)
+            val tg = Color.green(target)
+            val tb = Color.blue(target)
+
+            for (i in sourcePixels.indices) {
+                val src = sourcePixels[i]
+                // Mask bitmap stores sigmoid probabilities as grayscale.
+                // Threshold only after it has been resized to source resolution.
+                if (Color.red(maskPixels[i]) < 128) {
+                    output[i] = Color.TRANSPARENT
+                    continue
+                }
+
+                val r = Color.red(src)
+                val g = Color.green(src)
+                val b = Color.blue(src)
+                val luminance = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+                val shade = when (finish) {
+                    "МАТ" -> 0.62f + luminance * 0.52f
+                    "САТИН" -> 0.42f + luminance * 0.78f
+                    "МЕТАЛЛИК" -> 0.34f + luminance * 0.96f
+                    "ПЕРЛАМУТР" -> 0.40f + luminance * 0.90f
+                    "ХРОМ" -> 0.22f + luminance * 1.18f
+                    "КАРБОН" -> 0.52f + luminance * 0.48f
+                    else -> 0.30f + luminance * 0.90f
+                }
+                val highlight = when (finish) {
+                    "ГЛЯНЕЦ", "ХРОМ" -> max(0f, luminance - 0.68f) * 0.24f
+                    "МЕТАЛЛИК", "ПЕРЛАМУТР" -> max(0f, luminance - 0.55f) * 0.13f
+                    else -> 0f
+                }
+                val filmR = (tr * shade + 255f * highlight).toInt().coerceIn(0, 255)
+                val filmG = (tg * shade + 255f * highlight).toInt().coerceIn(0, 255)
+                val filmB = (tb * shade + 255f * highlight).toInt().coerceIn(0, 255)
+                val sourceMix = if (finish == "МАТ") 0.08f else 0.14f
+
+                output[i] = Color.argb(
+                    255,
+                    (filmR * (1f - sourceMix) + r * sourceMix).toInt().coerceIn(0, 255),
+                    (filmG * (1f - sourceMix) + g * sourceMix).toInt().coerceIn(0, 255),
+                    (filmB * (1f - sourceMix) + b * sourceMix).toInt().coerceIn(0, 255)
+                )
             }
-            val r = android.graphics.Color.red(src)
-            val g = android.graphics.Color.green(src)
-            val b = android.graphics.Color.blue(src)
-            val luminance = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
-            val shade = when (finish) {
-                "МАТ" -> 0.62f + luminance * 0.52f
-                "САТИН" -> 0.42f + luminance * 0.78f
-                "МЕТАЛЛИК" -> 0.34f + luminance * 0.96f
-                "ПЕРЛАМУТР" -> 0.40f + luminance * 0.90f
-                "ХРОМ" -> 0.22f + luminance * 1.18f
-                "КАРБОН" -> 0.52f + luminance * 0.48f
-                else -> 0.30f + luminance * 0.90f
-            }
-            val highlight = when (finish) {
-                "ГЛЯНЕЦ", "ХРОМ" -> max(0f, luminance - 0.68f) * 0.24f
-                "МЕТАЛЛИК", "ПЕРЛАМУТР" -> max(0f, luminance - 0.55f) * 0.13f
-                else -> 0f
-            }
-            val filmR = (tr * shade + 255f * highlight).toInt().coerceIn(0, 255)
-            val filmG = (tg * shade + 255f * highlight).toInt().coerceIn(0, 255)
-            val filmB = (tb * shade + 255f * highlight).toInt().coerceIn(0, 255)
-            val sourceMix = if (finish == "МАТ") 0.08f else 0.14f
-            output[i] = android.graphics.Color.argb(
-                225,
-                (filmR * (1f - sourceMix) + r * sourceMix).toInt().coerceIn(0, 255),
-                (filmG * (1f - sourceMix) + g * sourceMix).toInt().coerceIn(0, 255),
-                (filmB * (1f - sourceMix) + b * sourceMix).toInt().coerceIn(0, 255)
-            )
+            return Bitmap.createBitmap(output, width, height, Bitmap.Config.ARGB_8888)
+        } finally {
+            scaledMask.recycle()
         }
-        return Bitmap.createBitmap(output, width, height, Bitmap.Config.ARGB_8888)
     }
 
     private fun ImageProxy.toUprightBitmap(): Bitmap? {
@@ -178,11 +192,16 @@ class WrapVisionFrameAnalyzer(
         getPixels(pixels, 0, size, 0, 0, size, size)
         val planeSize = size * size
         val tensor = FloatArray(planeSize * 3)
+
         for (index in pixels.indices) {
             val pixel = pixels[index]
-            tensor[index] = ((pixel shr 16) and 0xFF) / 255f
-            tensor[planeSize + index] = ((pixel shr 8) and 0xFF) / 255f
-            tensor[planeSize * 2 + index] = (pixel and 0xFF) / 255f
+            val red = ((pixel shr 16) and 0xFF) / 255f
+            val green = ((pixel shr 8) and 0xFF) / 255f
+            val blue = (pixel and 0xFF) / 255f
+
+            tensor[index] = (red - 0.485f) / 0.229f
+            tensor[planeSize + index] = (green - 0.456f) / 0.224f
+            tensor[planeSize * 2 + index] = (blue - 0.406f) / 0.225f
         }
         return tensor
     }
