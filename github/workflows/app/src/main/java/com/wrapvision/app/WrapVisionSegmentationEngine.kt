@@ -117,12 +117,21 @@ class WrapVisionSegmentationEngine(
 
                 val detections = ArrayList<DetectionMask>()
                 for (query in 0 until QUERY_COUNT) {
+                    // RF-DETR DETR classification head is mutually exclusive:
+                    // apply softmax over all 23 classes plus the no-object channel.
+                    val classOffset = query * (CLASS_COUNT + 1)
+                    var maxLogit = Float.NEGATIVE_INFINITY
+                    for (classId in 0..CLASS_COUNT) {
+                        maxLogit = max(maxLogit, logits[classOffset + classId])
+                    }
+                    var denominator = 0.0
+                    for (classId in 0..CLASS_COUNT) {
+                        denominator += exp((logits[classOffset + classId] - maxLogit).toDouble())
+                    }
                     var bestClass = -1
                     var bestScore = 0f
-                    val classOffset = query * (CLASS_COUNT + 1)
                     for (classId in 0 until CLASS_COUNT) {
-                        val raw = logits[classOffset + classId].coerceIn(-16f, 16f)
-                        val score = (1.0 / (1.0 + exp(-raw.toDouble()))).toFloat()
+                        val score = (exp((logits[classOffset + classId] - maxLogit).toDouble()) / denominator).toFloat()
                         if (score > bestScore) {
                             bestScore = score
                             bestClass = classId
