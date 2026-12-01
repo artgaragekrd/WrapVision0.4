@@ -66,28 +66,40 @@ class WrapVisionSegmentationEngine(
     }
 
     @Synchronized
-    fun infer(source: Bitmap, wholeBodyMode: Boolean, wrapColor: Int, selectedPartClass: String? = null): List<DetectionMask> {
-        val resized = Bitmap.createScaledBitmap(source, INPUT_SIZE, INPUT_SIZE, true)
-        val inputValues = FloatArray(3 * INPUT_SIZE * INPUT_SIZE)
-        var p = 0
-        for (channel in 0..2) {
-            for (y in 0 until INPUT_SIZE) {
-                for (x in 0 until INPUT_SIZE) {
-                    val pixel = resized.getPixel(x, y)
-                    val value = when (channel) {
-                        0 -> Color.red(pixel) / 255f
-                        1 -> Color.green(pixel) / 255f
-                        else -> Color.blue(pixel) / 255f
-                    }
-                    inputValues[p++] = (value - MEAN[channel]) / STD[channel]
-                }
-            }
-        }
+    fun infer(
+        source: Bitmap,
+        wholeBodyMode: Boolean,
+        wrapColor: Int,
+        selectedPartClass: String? = null
+    ): List<DetectionMask> {
+        // Letterbox instead of stretching the camera frame into a square.
+        // This keeps vehicle proportions and lets us invert the transform exactly.
+        val scale = min(INPUT_SIZE.toFloat() / source.width, INPUT_SIZE.toFloat() / source.height)
+        val scaledWidth = (source.width * scale).toInt().coerceIn(1, INPUT_SIZE)
+        val scaledHeight = (source.height * scale).toInt().coerceIn(1, INPUT_SIZE)
+        val padLeft = (INPUT_SIZE - scaledWidth) / 2
+        val padTop = (INPUT_SIZE - scaledHeight) / 2
+        val resized = Bitmap.createScaledBitmap(source, scaledWidth, scaledHeight, true)
+        val pixels = IntArray(scaledWidth * scaledHeight)
+        resized.getPixels(pixels, 0, scaledWidth, 0, 0, scaledWidth, scaledHeight)
         if (resized !== source) resized.recycle()
 
-        val inputBuffer = FloatBuffer.wrap(inputValues)
+        // Padding is the ImageNet mean, so normalized padding is exactly zero.
+        val planeSize = INPUT_SIZE * INPUT_SIZE
+        val inputValues = FloatArray(3 * planeSize)
+        for (y in 0 until scaledHeight) {
+            for (x in 0 until scaledWidth) {
+                val pixel = pixels[y * scaledWidth + x]
+                val index = (y + padTop) * INPUT_SIZE + x + padLeft
+                inputValues[index] = (Color.red(pixel) / 255f - MEAN[0]) / STD[0]
+                inputValues[planeSize + index] = (Color.green(pixel) / 255f - MEAN[1]) / STD[1]
+                inputValues[2 * planeSize + index] = (Color.blue(pixel) / 255f - MEAN[2]) / STD[2]
+            }
+        }
+
         val inputTensor = OnnxTensor.createTensor(
-            env, inputBuffer, longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
+            env, FloatBuffer.wrap(inputValues),
+            longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
         )
         try {
             session.run(mapOf(session.inputNames.first() to inputTensor)).use { result ->
@@ -119,36 +131,50 @@ class WrapVisionSegmentationEngine(
                     if (bestClass < 0 || bestScore < SCORE_THRESHOLD) continue
                     if (!WrapVisionClassMap.shouldApplyWrap(bestClass, wholeBodyMode, selectedPartClass)) continue
 
-                    // RF-DETR boxes are normalized cx,cy,w,h. Use them as a
-                    // conservative spatial guard so a mask cannot paint far outside
-                    // the detected vehicle part.
+                    // Exported boxes are normalized center-x/center-y/width/height.
+                    // Convert their model-space coordinates back to the original frame.
                     val boxOffset = query * 4
-                    val cx = boxes[boxOffset].coerceIn(0f, 1f)
-                    val cy = boxes[boxOffset + 1].coerceIn(0f, 1f)
-                    val bw = boxes[boxOffset + 2].coerceIn(0f, 1f)
-                    val bh = boxes[boxOffset + 3].coerceIn(0f, 1f)
+                    val cx = boxes[boxOffset].coerceIn(0f, 1f) * INPUT_SIZE
+                    val cy = boxes[boxOffset + 1].coerceIn(0f, 1f) * INPUT_SIZE
+                    val bw = boxes[boxOffset + 2].coerceIn(0f, 1f) * INPUT_SIZE
+                    val bh = boxes[boxOffset + 3].coerceIn(0f, 1f) * INPUT_SIZE
                     if (bw <= 0f || bh <= 0f) continue
-                    val padX = bw * 0.08f
-                    val padY = bh * 0.08f
-                    val left = (((cx - bw / 2f - padX).coerceAtLeast(0f)) * source.width).toInt()
-                    val top = (((cy - bh / 2f - padY).coerceAtLeast(0f)) * source.height).toInt()
-                    val right = (((cx + bw / 2f + padX).coerceAtMost(1f)) * source.width).toInt()
-                    val bottom = (((cy + bh / 2f + padY).coerceAtMost(1f)) * source.height).toInt()
+                    val left = (((cx - bw / 2f - padLeft) / scale).toInt()).coerceIn(0, source.width)
+                    val top = (((cy - bh / 2f - padTop) / scale).toInt()).coerceIn(0, source.height)
+                    val right = (((cx + bw / 2f - padLeft) / scale).toInt()).coerceIn(0, source.width)
+                    val bottom = (((cy + bh / 2f - padTop) / scale).toInt()).coerceIn(0, source.height)
                     if (right <= left || bottom <= top) continue
 
                     val offset = query * MASK_SIZE * MASK_SIZE
                     val smallMask = maskLogits.copyOfRange(offset, offset + MASK_SIZE * MASK_SIZE)
-                    val fullMask = resizeMaskBilinear(smallMask, source.width, source.height)
-                    // Clamp the low-resolution mask to its corresponding detection box.
-                    for (y in 0 until source.height) {
-                        if (y < top || y >= bottom) {
-                            java.util.Arrays.fill(fullMask, y * source.width, (y + 1) * source.width, 0)
-                        } else {
-                            val row = y * source.width
-                            for (x in 0 until left) fullMask[row + x] = 0
-                            for (x in right until source.width) fullMask[row + x] = 0
+                    val fullMask = ByteArray(source.width * source.height)
+
+                    // Sample the low-resolution mask in letterboxed model coordinates.
+                    // This avoids stretching the 78x78 mask over the wrong aspect ratio.
+                    for (y in top until bottom) {
+                        val my = (((y + 0.5f) * scale + padTop) / INPUT_SIZE * MASK_SIZE)
+                            .coerceIn(0f, (MASK_SIZE - 1).toFloat())
+                        val y0 = my.toInt()
+                        val y1 = min(y0 + 1, MASK_SIZE - 1)
+                        val wy = my - y0
+                        for (x in left until right) {
+                            val mx = (((x + 0.5f) * scale + padLeft) / INPUT_SIZE * MASK_SIZE)
+                                .coerceIn(0f, (MASK_SIZE - 1).toFloat())
+                            val x0 = mx.toInt()
+                            val x1 = min(x0 + 1, MASK_SIZE - 1)
+                            val wx = mx - x0
+                            val v00 = smallMask[y0 * MASK_SIZE + x0]
+                            val v01 = smallMask[y0 * MASK_SIZE + x1]
+                            val v10 = smallMask[y1 * MASK_SIZE + x0]
+                            val v11 = smallMask[y1 * MASK_SIZE + x1]
+                            val topValue = v00 * (1f - wx) + v01 * wx
+                            val bottomValue = v10 * (1f - wx) + v11 * wx
+                            val value = topValue * (1f - wy) + bottomValue * wy
+                            // RF-DETR mask output is a logit; zero is sigmoid(0.5).
+                            if (value > 0f) fullMask[y * source.width + x] = 1
                         }
                     }
+
                     if (fullMask.any { it.toInt() != 0 }) {
                         detections.add(
                             DetectionMask(
