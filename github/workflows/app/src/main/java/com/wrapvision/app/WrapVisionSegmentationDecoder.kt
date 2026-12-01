@@ -5,15 +5,9 @@ import android.graphics.Color
 import kotlin.math.exp
 
 /**
- * RF-DETR raw-output decoder.
- *
- * dets:   [1,100,4] normalized cxcywh boxes
- * labels: [1,100,24] raw class logits (23 active classes + background)
- * masks:  [1,100,78,78] raw per-query mask logits
- *
- * RF-DETR masks are full-frame masks. They must be resized to the source
- * image, not placed inside each detection box. The box tensor is validated
- * but is not used to crop the masks.
+ * RF-DETR post-processing matching rfdetr.models.postprocess.PostProcess.
+ * dets [1,100,4] = normalized cxcywh; labels [1,100,24] = raw logits;
+ * masks [1,100,78,78] = raw full-frame mask logits.
  */
 object WrapVisionSegmentationDecoder {
     data class Result(val mask: Bitmap, val detections: Int, val bestScore: Float)
@@ -27,9 +21,11 @@ object WrapVisionSegmentationDecoder {
 
     private const val QUERY_COUNT = 100
     private const val CLASS_COUNT = 23
+    private const val OUTPUT_CLASS_COUNT = 24
     private const val MASK_SIZE = 78
     private const val SCORE_THRESHOLD = 0.45f
-    private const val MAX_CANDIDATES = 300
+    private const val NUM_SELECT = 300
+    private const val LOGIT_CLAMP = 8f
 
     private val paintableBodyParts = setOf(
         "back_bumper", "back_door", "back_left_door", "back_right_door",
@@ -50,7 +46,7 @@ object WrapVisionSegmentationDecoder {
         require(dets.shape.contentEquals(longArrayOf(1, QUERY_COUNT.toLong(), 4L))) {
             "Unexpected dets shape: ${dets.shape.contentToString()}"
         }
-        require(labels.shape.contentEquals(longArrayOf(1, QUERY_COUNT.toLong(), 24L))) {
+        require(labels.shape.contentEquals(longArrayOf(1, QUERY_COUNT.toLong(), OUTPUT_CLASS_COUNT.toLong()))) {
             "Unexpected labels shape: ${labels.shape.contentToString()}"
         }
         require(masks.shape.contentEquals(longArrayOf(1, QUERY_COUNT.toLong(), MASK_SIZE.toLong(), MASK_SIZE.toLong()))) {
@@ -60,46 +56,38 @@ object WrapVisionSegmentationDecoder {
             "Expected $CLASS_COUNT active classes, got ${classNames.size}"
         }
 
-        // RF-DETR exports boxes as normalized cxcywh. Validate them and keep
-        // their query association intact; segmentation masks themselves are
-        // full-frame and are not cropped to these boxes.
+        // Match upstream RF-DETR: sigmoid all 23 class logits, flatten the
+        // query x class grid, rank globally, and keep the top 300 pairs.
+        // The 24th output slot is not in class_names.json and is excluded.
+        val all = ArrayList<Candidate>(QUERY_COUNT * CLASS_COUNT)
         for (query in 0 until QUERY_COUNT) {
-            val offset = query * 4
-            if ((0..3).any { !dets.values[offset + it].isFinite() }) continue
-        }
-
-        // Match RF-DETR PostProcess: sigmoid every active class logit,
-        // flatten query/class pairs, threshold, then keep the highest scores.
-        // The last output class is the background slot and is excluded.
-        val candidates = ArrayList<Candidate>()
-        for (query in 0 until QUERY_COUNT) {
-            val offset = query * 24
+            val offset = query * OUTPUT_CLASS_COUNT
             for (classIndex in 0 until CLASS_COUNT) {
-                val className = classNames[classIndex]
-                val allowed = if (mode == MODE_PARTS) {
-                    classMatchesPart(className, selectedPart)
-                } else {
-                    className in paintableBodyParts
-                }
-                if (!allowed) continue
-
                 val logit = labels.values[offset + classIndex]
                 if (!logit.isFinite()) continue
-                val score = sigmoid(logit)
-                if (score > SCORE_THRESHOLD) {
-                    candidates.add(Candidate(query, classIndex, score, className))
-                }
+                all.add(Candidate(query, classIndex, sigmoid(logit), classNames[classIndex]))
             }
         }
+        if (all.isEmpty()) return null
 
-        if (candidates.isEmpty()) return null
-        candidates.sortByDescending { it.score }
-        val selected = candidates.take(MAX_CANDIDATES)
+        all.sortWith(
+            compareByDescending<Candidate> { it.score }
+                .thenBy { it.query * CLASS_COUNT + it.classIndex }
+        )
+        val selected = all.take(NUM_SELECT).filter { candidate ->
+            if (candidate.score <= SCORE_THRESHOLD) return@filter false
+            if (mode == MODE_PARTS) {
+                classMatchesPart(candidate.className, selectedPart)
+            } else {
+                candidate.className in paintableBodyParts
+            }
+        }
         if (selected.isEmpty()) return null
 
-        // Combine selected per-instance logits using pixelwise maximum.
-        // Keep logits until after interpolation: RF-DETR thresholds masks
-        // after bilinear upsampling (logit > 0, equivalent to probability > .5).
+        // Upstream PostProcess gathers the selected query mask logits, then
+        // bilinearly upsamples logits and thresholds at 0.0. Preserve the
+        // raw-logit boundary through Android bitmap resizing by encoding a
+        // linear [-8,+8] logit ramp into grayscale (128 == logit 0).
         val combined = FloatArray(MASK_SIZE * MASK_SIZE) { Float.NEGATIVE_INFINITY }
         for (candidate in selected) {
             val offset = candidate.query * MASK_SIZE * MASK_SIZE
@@ -111,15 +99,14 @@ object WrapVisionSegmentationDecoder {
             }
         }
 
-        // Encode sigmoid(mask logits) as grayscale. The analyzer bilinearly
-        // resizes this bitmap to the original frame and thresholds afterwards.
         val pixels = IntArray(combined.size)
         var hasForeground = false
         for (i in combined.indices) {
             val logit = combined[i]
-            val probability = if (logit.isFinite()) sigmoid(logit) else 0f
-            val gray = (probability * 255f).toInt().coerceIn(0, 255)
             if (logit > 0f) hasForeground = true
+            val normalized = ((logit.coerceIn(-LOGIT_CLAMP, LOGIT_CLAMP) + LOGIT_CLAMP) /
+                (2f * LOGIT_CLAMP))
+            val gray = (normalized * 255f).toInt().coerceIn(0, 255)
             pixels[i] = Color.rgb(gray, gray, gray)
         }
         if (!hasForeground) return null
@@ -134,23 +121,20 @@ object WrapVisionSegmentationDecoder {
     private fun findOutput(
         inference: RfdetrOnnxModel.Inference,
         expectedName: String
-    ): RfdetrOnnxModel.TensorOutput {
-        return inference.outputs[expectedName]
+    ): RfdetrOnnxModel.TensorOutput =
+        inference.outputs[expectedName]
             ?: inference.outputs.entries.firstOrNull {
                 it.key.equals(expectedName, ignoreCase = true) ||
                     it.key.contains(expectedName, ignoreCase = true)
             }?.value
             ?: throw IllegalStateException("ONNX output '$expectedName' is missing")
-    }
 
-    private fun sigmoid(value: Float): Float {
-        return if (value >= 0f) {
-            1f / (1f + exp(-value))
-        } else {
+    private fun sigmoid(value: Float): Float =
+        if (value >= 0f) 1f / (1f + exp(-value))
+        else {
             val e = exp(value)
             e / (1f + e)
         }
-    }
 
     private fun classMatchesPart(className: String, part: String): Boolean {
         val key = part.lowercase()
@@ -158,10 +142,12 @@ object WrapVisionSegmentationDecoder {
             key.contains("капот") -> className == "hood"
             key.contains("бампер") && key.contains("перед") -> className == "front_bumper"
             key.contains("бампер") && key.contains("зад") -> className == "back_bumper"
-            key.contains("двер") && key.contains("перед") && key.contains("лев") -> className == "front_left_door"
-            key.contains("двер") && key.contains("перед") && key.contains("прав") -> className == "front_right_door"
-            key.contains("двер") && key.contains("зад") && key.contains("лев") -> className == "back_left_door"
-            key.contains("двер") && key.contains("зад") && key.contains("прав") -> className == "back_right_door"
+            key.contains("двер") && key.contains("перед") &&
+                (key.contains("лев") || key.contains("прав")) ->
+                className == "front_door" || className == "front_left_door" || className == "front_right_door"
+            key.contains("двер") && key.contains("зад") &&
+                (key.contains("лев") || key.contains("прав")) ->
+                className == "back_door" || className == "back_left_door" || className == "back_right_door"
             key.contains("багаж") -> className == "trunk" || className == "tailgate"
             key.contains("зеркал") && key.contains("лев") -> className == "left_mirror"
             key.contains("зеркал") && key.contains("прав") -> className == "right_mirror"
