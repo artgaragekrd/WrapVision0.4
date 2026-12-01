@@ -387,7 +387,6 @@ class MainActivity : AppCompatActivity() {
                         .build()
                     analysis.setAnalyzer(analysisExecutor, CameraMaskAnalyzer(
                         engine = engine,
-                        executor = analysisExecutor,
                         isWholeBodyMode = { selectedMode == "body" },
                         selectedPartClass = { selectedPartClass },
                         selectedWrapColor = { selectedColor },
