@@ -35,6 +35,15 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
+      - name: Download and verify WrapVision ONNX model
+        working-directory: github/workflows/app/src/main/assets
+        run: |
+          curl -fL --retry 3 --retry-delay 2 \
+            -o wrapvision_seg_nano_fp32.onnx \
+            https://github.com/artgaragekrd/WrapVision0.4/releases/download/wrapvision-model-v1/wrapvision_seg_nano_fp32.onnx
+          echo "981379415936af1b0588ecdd41b9883033fd8002fd444e8f45f1c9e008c5ecb7  wrapvision_seg_nano_fp32.onnx" | sha256sum --check
+          test "$(stat -c%s wrapvision_seg_nano_fp32.onnx)" -eq 131727388
+
       - name: Compile debug APK
         working-directory: github/workflows
         run: gradle :app:assembleDebug --stacktrace
