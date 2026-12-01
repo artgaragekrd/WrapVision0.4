@@ -12,21 +12,19 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Bitmap-to-mask inference for the exported WrapVision RF-DETR Seg-Nano model.
- *
- * Expected export: input [1,3,312,312], dets [1,100,4],
- * labels [1,100,24] (23 foreground classes + final no-object slot),
- * masks [1,100,78,78].
+ * RF-DETR Seg-Nano inference and instance-mask postprocessing.
+ * Input: [1,3,312,312], outputs: dets [1,100,4],
+ * labels [1,100,24], masks [1,100,78,78].
  */
-class WrapVisionSegmentationEngine(
-    modelFile: File
-) : AutoCloseable {
+class WrapVisionSegmentationEngine(modelFile: File) : AutoCloseable {
     companion object {
         private const val INPUT_SIZE = 312
         private const val QUERY_COUNT = 100
         private const val CLASS_COUNT = 23
+        private const val OUTPUT_CLASSES = 24
         private const val MASK_SIZE = 78
         private const val SCORE_THRESHOLD = 0.45f
+        private const val TOP_K = 300
         private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
         private val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
     }
@@ -42,26 +40,24 @@ class WrapVisionSegmentationEngine(
         val bottom: Int
     )
 
+    private data class Candidate(val query: Int, val classId: Int, val score: Float)
+
     private val env = OrtEnvironment.getEnvironment()
     private val session: OrtSession
 
     init {
         require(modelFile.isFile) { "Файл модели не найден: ${modelFile.absolutePath}" }
         val options = OrtSession.SessionOptions()
-        session = try {
-            env.createSession(modelFile.absolutePath, options)
-        } finally {
-            options.close()
-        }
+        session = try { env.createSession(modelFile.absolutePath, options) } finally { options.close() }
         val input = session.inputInfo.values.firstOrNull()?.info
             ?: error("У модели отсутствует вход")
         val shape = (input as? ai.onnxruntime.TensorInfo)?.shape
             ?: error("Вход модели не является тензором")
-        require(shape.contentEquals(longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong()))) {
+        require(shape.contentEquals(longArrayOf(1, 3, 312, 312))) {
             "Неожиданный размер входа модели: ${shape.contentToString()}"
         }
         require(session.outputNames.containsAll(listOf("dets", "labels", "masks"))) {
-            "В ONNX отсутствуют ожидаемые выходы dets/labels/masks: ${session.outputNames}"
+            "В ONNX отсутствуют выходы dets/labels/masks: ${session.outputNames}"
         }
     }
 
@@ -72,8 +68,8 @@ class WrapVisionSegmentationEngine(
         wrapColor: Int,
         selectedPartClass: String? = null
     ): List<DetectionMask> {
-        // Letterbox instead of stretching the camera frame into a square.
-        // This keeps vehicle proportions and lets us invert the transform exactly.
+        require(source.width > 0 && source.height > 0)
+        // Letterbox to preserve aspect ratio. Padding is ImageNet mean -> zero after normalization.
         val scale = min(INPUT_SIZE.toFloat() / source.width, INPUT_SIZE.toFloat() / source.height)
         val scaledWidth = (source.width * scale).toInt().coerceIn(1, INPUT_SIZE)
         val scaledHeight = (source.height * scale).toInt().coerceIn(1, INPUT_SIZE)
@@ -84,126 +80,117 @@ class WrapVisionSegmentationEngine(
         resized.getPixels(pixels, 0, scaledWidth, 0, 0, scaledWidth, scaledHeight)
         if (resized !== source) resized.recycle()
 
-        // Padding is the ImageNet mean, so normalized padding is exactly zero.
-        val planeSize = INPUT_SIZE * INPUT_SIZE
-        val inputValues = FloatArray(3 * planeSize)
-        for (y in 0 until scaledHeight) {
-            for (x in 0 until scaledWidth) {
-                val pixel = pixels[y * scaledWidth + x]
-                val index = (y + padTop) * INPUT_SIZE + x + padLeft
-                inputValues[index] = (Color.red(pixel) / 255f - MEAN[0]) / STD[0]
-                inputValues[planeSize + index] = (Color.green(pixel) / 255f - MEAN[1]) / STD[1]
-                inputValues[2 * planeSize + index] = (Color.blue(pixel) / 255f - MEAN[2]) / STD[2]
-            }
+        val plane = INPUT_SIZE * INPUT_SIZE
+        val inputValues = FloatArray(3 * plane)
+        for (y in 0 until scaledHeight) for (x in 0 until scaledWidth) {
+            val p = pixels[y * scaledWidth + x]
+            val i = (y + padTop) * INPUT_SIZE + x + padLeft
+            inputValues[i] = (Color.red(p) / 255f - MEAN[0]) / STD[0]
+            inputValues[plane + i] = (Color.green(p) / 255f - MEAN[1]) / STD[1]
+            inputValues[2 * plane + i] = (Color.blue(p) / 255f - MEAN[2]) / STD[2]
         }
 
         val inputTensor = OnnxTensor.createTensor(
-            env, FloatBuffer.wrap(inputValues),
-            longArrayOf(1, 3, INPUT_SIZE.toLong(), INPUT_SIZE.toLong())
+            env, FloatBuffer.wrap(inputValues), longArrayOf(1, 3, 312, 312)
         )
         try {
             session.run(mapOf(session.inputNames.first() to inputTensor)).use { result ->
                 val boxes = tensorFloats(result.get("dets").get() as OnnxTensor)
                 val logits = tensorFloats(result.get("labels").get() as OnnxTensor)
                 val maskLogits = tensorFloats(result.get("masks").get() as OnnxTensor)
-
                 require(boxes.size == QUERY_COUNT * 4) { "Неверная форма dets: ${boxes.size}" }
-                require(logits.size == QUERY_COUNT * (CLASS_COUNT + 1)) {
-                    "Неверная форма labels: ${logits.size}"
-                }
-                require(maskLogits.size == QUERY_COUNT * MASK_SIZE * MASK_SIZE) {
-                    "Неверная форма masks: ${maskLogits.size}"
-                }
+                require(logits.size == QUERY_COUNT * OUTPUT_CLASSES) { "Неверная форма labels: ${logits.size}" }
+                require(maskLogits.size == QUERY_COUNT * MASK_SIZE * MASK_SIZE) { "Неверная форма masks: ${maskLogits.size}" }
 
-                val detections = ArrayList<DetectionMask>()
-                for (query in 0 until QUERY_COUNT) {
-                    // RF-DETR DETR classification head is mutually exclusive:
-                    // apply softmax over all 23 classes plus the no-object channel.
-                    val classOffset = query * (CLASS_COUNT + 1)
-                    var maxLogit = Float.NEGATIVE_INFINITY
-                    for (classId in 0..CLASS_COUNT) {
-                        maxLogit = max(maxLogit, logits[classOffset + classId])
+                // RF-DETR uses independent sigmoid class scores. Rank query/class
+                // pairs globally (top-300), rather than softmaxing classes per query.
+                val candidates = ArrayList<Candidate>(QUERY_COUNT * CLASS_COUNT)
+                for (q in 0 until QUERY_COUNT) {
+                    val base = q * OUTPUT_CLASSES
+                    for (c in 0 until CLASS_COUNT) {
+                        val logit = logits[base + c]
+                        if (!logit.isFinite()) continue
+                        val score = sigmoid(logit)
+                        if (score > SCORE_THRESHOLD) candidates.add(Candidate(q, c, score))
                     }
-                    var denominator = 0.0
-                    for (classId in 0..CLASS_COUNT) {
-                        denominator += exp((logits[classOffset + classId] - maxLogit).toDouble())
-                    }
-                    var bestClass = -1
-                    var bestScore = 0f
-                    for (classId in 0 until CLASS_COUNT) {
-                        val score = (exp((logits[classOffset + classId] - maxLogit).toDouble()) / denominator).toFloat()
-                        if (score > bestScore) {
-                            bestScore = score
-                            bestClass = classId
-                        }
-                    }
-                    if (bestClass < 0 || bestScore < SCORE_THRESHOLD) continue
-                    if (!WrapVisionClassMap.shouldApplyWrap(bestClass, wholeBodyMode, selectedPartClass)) continue
+                }
+                candidates.sortWith(
+                    compareByDescending<Candidate> { it.score }
+                        .thenBy { it.query * CLASS_COUNT + it.classId }
+                )
 
-                    // Exported boxes are normalized center-x/center-y/width/height.
-                    // Convert their model-space coordinates back to the original frame.
-                    val boxOffset = query * 4
-                    val cx = boxes[boxOffset].coerceIn(0f, 1f) * INPUT_SIZE
-                    val cy = boxes[boxOffset + 1].coerceIn(0f, 1f) * INPUT_SIZE
-                    val bw = boxes[boxOffset + 2].coerceIn(0f, 1f) * INPUT_SIZE
-                    val bh = boxes[boxOffset + 3].coerceIn(0f, 1f) * INPUT_SIZE
-                    if (bw <= 0f || bh <= 0f) continue
-                    val left = (((cx - bw / 2f - padLeft) / scale).toInt()).coerceIn(0, source.width)
-                    val top = (((cy - bh / 2f - padTop) / scale).toInt()).coerceIn(0, source.height)
-                    val right = (((cx + bw / 2f - padLeft) / scale).toInt()).coerceIn(0, source.width)
-                    val bottom = (((cy + bh / 2f - padTop) / scale).toInt()).coerceIn(0, source.height)
+                val selected = candidates.asSequence().take(TOP_K).filter {
+                    WrapVisionClassMap.shouldApplyWrap(it.classId, wholeBodyMode, selectedPartClass)
+                }.toList()
+
+                val output = ArrayList<DetectionMask>(selected.size)
+                for (candidate in selected) {
+                    val q = candidate.query
+                    val bi = q * 4
+                    val cx = boxes[bi]
+                    val cy = boxes[bi + 1]
+                    val bw = boxes[bi + 2]
+                    val bh = boxes[bi + 3]
+                    if (!cx.isFinite() || !cy.isFinite() || !bw.isFinite() || !bh.isFinite() || bw <= 0f || bh <= 0f) continue
+
+                    // Boxes are normalized cxcywh in model coordinates; invert letterbox.
+                    val left = (((cx - bw / 2f) * INPUT_SIZE - padLeft) / scale).toInt().coerceIn(0, source.width)
+                    val top = (((cy - bh / 2f) * INPUT_SIZE - padTop) / scale).toInt().coerceIn(0, source.height)
+                    val right = (((cx + bw / 2f) * INPUT_SIZE - padLeft) / scale).toInt().coerceIn(0, source.width)
+                    val bottom = (((cy + bh / 2f) * INPUT_SIZE - padTop) / scale).toInt().coerceIn(0, source.height)
                     if (right <= left || bottom <= top) continue
 
-                    val offset = query * MASK_SIZE * MASK_SIZE
-                    val smallMask = maskLogits.copyOfRange(offset, offset + MASK_SIZE * MASK_SIZE)
+                    // IMPORTANT: RF-DETR segmentation masks are full-frame query masks.
+                    // Do NOT crop them to the predicted detection box. Sample each output
+                    // mask at its corresponding letterboxed source pixel and threshold
+                    // interpolated logits at zero, matching the model's mask postprocess.
+                    val maskOffset = q * MASK_SIZE * MASK_SIZE
                     val fullMask = ByteArray(source.width * source.height)
-
-                    // Sample the low-resolution mask in letterboxed model coordinates.
-                    // This avoids stretching the 78x78 mask over the wrong aspect ratio.
-                    for (y in top until bottom) {
-                        val my = (((y + 0.5f) * scale + padTop) / INPUT_SIZE * MASK_SIZE)
+                    var foreground = false
+                    for (y in 0 until source.height) {
+                        val modelY = (y + 0.5f) * scale + padTop
+                        if (modelY < 0f || modelY >= INPUT_SIZE) continue
+                        val my = (modelY / INPUT_SIZE * MASK_SIZE - 0.5f)
                             .coerceIn(0f, (MASK_SIZE - 1).toFloat())
                         val y0 = my.toInt()
                         val y1 = min(y0 + 1, MASK_SIZE - 1)
                         val wy = my - y0
-                        for (x in left until right) {
-                            val mx = (((x + 0.5f) * scale + padLeft) / INPUT_SIZE * MASK_SIZE)
+                        for (x in 0 until source.width) {
+                            val modelX = (x + 0.5f) * scale + padLeft
+                            if (modelX < 0f || modelX >= INPUT_SIZE) continue
+                            val mx = (modelX / INPUT_SIZE * MASK_SIZE - 0.5f)
                                 .coerceIn(0f, (MASK_SIZE - 1).toFloat())
                             val x0 = mx.toInt()
                             val x1 = min(x0 + 1, MASK_SIZE - 1)
                             val wx = mx - x0
-                            val v00 = smallMask[y0 * MASK_SIZE + x0]
-                            val v01 = smallMask[y0 * MASK_SIZE + x1]
-                            val v10 = smallMask[y1 * MASK_SIZE + x0]
-                            val v11 = smallMask[y1 * MASK_SIZE + x1]
+                            val v00 = maskLogits[maskOffset + y0 * MASK_SIZE + x0]
+                            val v01 = maskLogits[maskOffset + y0 * MASK_SIZE + x1]
+                            val v10 = maskLogits[maskOffset + y1 * MASK_SIZE + x0]
+                            val v11 = maskLogits[maskOffset + y1 * MASK_SIZE + x1]
                             val topValue = v00 * (1f - wx) + v01 * wx
                             val bottomValue = v10 * (1f - wx) + v11 * wx
-                            val value = topValue * (1f - wy) + bottomValue * wy
-                            // RF-DETR mask output is a logit; zero is sigmoid(0.5).
-                            if (value > 0f) fullMask[y * source.width + x] = 1
+                            if (topValue * (1f - wy) + bottomValue * wy > 0f) {
+                                fullMask[y * source.width + x] = 1
+                                foreground = true
+                            }
                         }
                     }
-
-                    if (fullMask.any { it.toInt() != 0 }) {
-                        detections.add(
-                            DetectionMask(
-                                bestClass,
-                                WrapVisionClassMap.classNames[bestClass],
-                                bestScore,
-                                fullMask,
-                                left, top, right, bottom
-                            )
+                    if (foreground) output.add(
+                        DetectionMask(
+                            candidate.classId,
+                            WrapVisionClassMap.classNames[candidate.classId],
+                            candidate.score,
+                            fullMask, left, top, right, bottom
                         )
-                    }
+                    )
                 }
-                return detections.sortedByDescending { it.confidence }
+                return output.sortedByDescending { it.confidence }
             }
         } finally {
             inputTensor.close()
         }
     }
 
-    /** Creates a transparent ARGB overlay from the selected instance masks. */
     fun renderOverlay(
         source: Bitmap,
         detections: List<DetectionMask>,
@@ -222,8 +209,7 @@ class WrapVisionSegmentationEngine(
         val baseB = Color.blue(wrapColor)
         val a = alpha.coerceIn(0, 255)
 
-        // Detections arrive confidence-sorted. The first mask owns overlapping
-        // pixels, preventing duplicate panels from repeatedly painting the same area.
+        // Confidence order gives deterministic ownership of overlapping pixels.
         for (detection in detections) {
             val mask = detection.mask
             if (mask.size != width * height) continue
@@ -234,8 +220,7 @@ class WrapVisionSegmentationEngine(
                 val x = i % width
                 val y = i / width
                 val luminance = (0.2126f * Color.red(original) +
-                    0.7152f * Color.green(original) +
-                    0.0722f * Color.blue(original)) / 255f
+                    0.7152f * Color.green(original) + 0.0722f * Color.blue(original)) / 255f
                 val highlight = max(0f, luminance - 0.58f)
                 var shade = when (finish) {
                     "МАТ" -> (0.68f + luminance * 0.42f).coerceIn(0.62f, 1.08f)
@@ -246,9 +231,6 @@ class WrapVisionSegmentationEngine(
                     "КАРБОН" -> (0.34f + luminance * 0.68f).coerceIn(0.32f, 1.08f)
                     else -> (0.38f + luminance * 0.92f + highlight * 0.26f).coerceIn(0.36f, 1.36f)
                 }
-
-                // A restrained directional sheen makes finishes visibly distinct
-                // without replacing the original panel's light and shadow structure.
                 if (finish == "МЕТАЛЛИК" || finish == "ПЕРЛАМУТР") {
                     val grain = if (((x * 13 + y * 7) and 7) == 0) 0.035f else 0f
                     shade = (shade + grain).coerceIn(0.25f, 1.5f)
@@ -256,7 +238,6 @@ class WrapVisionSegmentationEngine(
                     val weave = if (((x / 3 + y / 3) and 1) == 0) 0.92f else 1.06f
                     shade = (shade * weave).coerceIn(0.25f, 1.25f)
                 }
-
                 output[i] = Color.argb(
                     a,
                     (baseR * shade).toInt().coerceIn(0, 255),
@@ -268,40 +249,17 @@ class WrapVisionSegmentationEngine(
         return Bitmap.createBitmap(output, width, height, Bitmap.Config.ARGB_8888)
     }
 
-    private fun tensorFloats(tensor: OnnxTensor): FloatArray {
-        val buffer = tensor.floatBuffer
-        val copy = buffer.duplicate()
-        copy.rewind()
-        val values = FloatArray(copy.remaining())
-        copy.get(values)
-        return values
-    }
-
-    private fun resizeMaskBilinear(input: FloatArray, outWidth: Int, outHeight: Int): ByteArray {
-        val output = ByteArray(outWidth * outHeight)
-        val scaleX = MASK_SIZE.toFloat() / outWidth
-        val scaleY = MASK_SIZE.toFloat() / outHeight
-        for (y in 0 until outHeight) {
-            val fy = ((y + 0.5f) * scaleY - 0.5f).coerceIn(0f, (MASK_SIZE - 1).toFloat())
-            val y0 = fy.toInt()
-            val y1 = min(y0 + 1, MASK_SIZE - 1)
-            val wy = fy - y0
-            for (x in 0 until outWidth) {
-                val fx = ((x + 0.5f) * scaleX - 0.5f).coerceIn(0f, (MASK_SIZE - 1).toFloat())
-                val x0 = fx.toInt()
-                val x1 = min(x0 + 1, MASK_SIZE - 1)
-                val wx = fx - x0
-                val v00 = input[y0 * MASK_SIZE + x0]
-                val v01 = input[y0 * MASK_SIZE + x1]
-                val v10 = input[y1 * MASK_SIZE + x0]
-                val v11 = input[y1 * MASK_SIZE + x1]
-                val top = v00 * (1f - wx) + v01 * wx
-                val bottom = v10 * (1f - wx) + v11 * wx
-                val value = top * (1f - wy) + bottom * wy
-                if (value > 0f) output[y * outWidth + x] = 1
-            }
+    private fun sigmoid(value: Float): Float =
+        if (value >= 0f) 1f / (1f + exp(-value))
+        else {
+            val e = exp(value)
+            e / (1f + e)
         }
-        return output
+
+    private fun tensorFloats(tensor: OnnxTensor): FloatArray {
+        val copy = tensor.floatBuffer.duplicate()
+        copy.rewind()
+        return FloatArray(copy.remaining()).also { copy.get(it) }
     }
 
     override fun close() {
