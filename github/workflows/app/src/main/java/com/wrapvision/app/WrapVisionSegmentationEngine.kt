@@ -213,33 +213,51 @@ class WrapVisionSegmentationEngine(
     ): Bitmap {
         val width = source.width
         val height = source.height
-        val pixels = IntArray(width * height)
+        val sourcePixels = IntArray(width * height)
+        source.getPixels(sourcePixels, 0, width, 0, 0, width, height)
+        val output = IntArray(width * height)
+        val painted = BooleanArray(width * height)
         val baseR = Color.red(wrapColor)
         val baseG = Color.green(wrapColor)
         val baseB = Color.blue(wrapColor)
         val a = alpha.coerceIn(0, 255)
+
+        // Detections arrive confidence-sorted. The first mask owns overlapping
+        // pixels, preventing duplicate panels from repeatedly painting the same area.
         for (detection in detections) {
             val mask = detection.mask
             if (mask.size != width * height) continue
             for (i in mask.indices) {
-                if (mask[i].toInt() == 0) continue
-                val original = source.getPixel(i % width, i / width)
-                // Transfer the selected wrap hue while retaining the source panel's
-                // light/shadow structure instead of laying a flat translucent tint.
+                if (mask[i].toInt() == 0 || painted[i]) continue
+                painted[i] = true
+                val original = sourcePixels[i]
+                val x = i % width
+                val y = i / width
                 val luminance = (0.2126f * Color.red(original) +
                     0.7152f * Color.green(original) +
                     0.0722f * Color.blue(original)) / 255f
                 val highlight = max(0f, luminance - 0.58f)
-                val shade = when (finish) {
-                    "МАТ" -> (0.62f + luminance * 0.48f).coerceIn(0.62f, 1.05f)
-                    "САТИН" -> (0.48f + luminance * 0.72f + highlight * 0.08f).coerceIn(0.48f, 1.18f)
-                    "МЕТАЛЛИК" -> (0.40f + luminance * 0.82f + highlight * 0.28f).coerceIn(0.40f, 1.30f)
-                    "ПЕРЛАМУТР" -> (0.43f + luminance * 0.78f + highlight * 0.22f).coerceIn(0.43f, 1.28f)
-                    "ХРОМ" -> (0.30f + luminance * 1.02f + highlight * 0.42f).coerceIn(0.30f, 1.42f)
-                    "КАРБОН" -> (0.34f + luminance * 0.68f).coerceIn(0.34f, 1.05f)
-                    else -> (0.38f + luminance * 0.92f + highlight * 0.24f).coerceIn(0.38f, 1.34f)
+                var shade = when (finish) {
+                    "МАТ" -> (0.68f + luminance * 0.42f).coerceIn(0.62f, 1.08f)
+                    "САТИН" -> (0.50f + luminance * 0.68f + highlight * 0.10f).coerceIn(0.48f, 1.20f)
+                    "МЕТАЛЛИК" -> (0.40f + luminance * 0.82f + highlight * 0.32f).coerceIn(0.38f, 1.34f)
+                    "ПЕРЛАМУТР" -> (0.42f + luminance * 0.80f + highlight * 0.28f).coerceIn(0.40f, 1.34f)
+                    "ХРОМ" -> (0.28f + luminance * 1.05f + highlight * 0.48f).coerceIn(0.25f, 1.48f)
+                    "КАРБОН" -> (0.34f + luminance * 0.68f).coerceIn(0.32f, 1.08f)
+                    else -> (0.38f + luminance * 0.92f + highlight * 0.26f).coerceIn(0.36f, 1.36f)
                 }
-                pixels[i] = Color.argb(
+
+                // A restrained directional sheen makes finishes visibly distinct
+                // without replacing the original panel's light and shadow structure.
+                if (finish == "МЕТАЛЛИК" || finish == "ПЕРЛАМУТР") {
+                    val grain = if (((x * 13 + y * 7) and 7) == 0) 0.035f else 0f
+                    shade = (shade + grain).coerceIn(0.25f, 1.5f)
+                } else if (finish == "КАРБОН") {
+                    val weave = if (((x / 3 + y / 3) and 1) == 0) 0.92f else 1.06f
+                    shade = (shade * weave).coerceIn(0.25f, 1.25f)
+                }
+
+                output[i] = Color.argb(
                     a,
                     (baseR * shade).toInt().coerceIn(0, 255),
                     (baseG * shade).toInt().coerceIn(0, 255),
@@ -247,7 +265,7 @@ class WrapVisionSegmentationEngine(
                 )
             }
         }
-        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        return Bitmap.createBitmap(output, width, height, Bitmap.Config.ARGB_8888)
     }
 
     private fun tensorFloats(tensor: OnnxTensor): FloatArray {
