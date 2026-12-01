@@ -18,6 +18,7 @@ class CameraMaskAnalyzer(
     private val engine: WrapVisionSegmentationEngine,
     private val executor: ExecutorService,
     private val isWholeBodyMode: () -> Boolean,
+    private val selectedPartClass: () -> String?,
     private val selectedWrapColor: () -> Int,
     private val onMaskReady: (Bitmap?) -> Unit
 ) : ImageAnalysis.Analyzer {
@@ -35,7 +36,8 @@ class CameraMaskAnalyzer(
                 val masks = engine.infer(
                     upright,
                     isWholeBodyMode(),
-                    selectedWrapColor()
+                    selectedWrapColor(),
+                    selectedPartClass()
                 )
                 val overlay = engine.renderOverlay(
                     upright, masks, selectedWrapColor()
