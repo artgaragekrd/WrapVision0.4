@@ -17,9 +17,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import android.util.Size
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
@@ -35,6 +39,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var modeStatus: TextView
 
     private var cameraProvider: ProcessCameraProvider? = null
+    private var analysisExecutor: ExecutorService? = null
+    private var onnxModel: RfdetrOnnxModel? = null
     private var selectedColor: Int = Color.rgb(40, 45, 55)
     private var selectedColorCode = "ЦВЕТ НЕ ВЫБРАН"
     private var selectedMode = MODE_BODY
@@ -211,10 +217,57 @@ class MainActivity : AppCompatActivity() {
             try {
                 val provider = future.get()
                 cameraProvider = provider
-                val preview = Preview.Builder().build()
-                preview.surfaceProvider = cameraPreview.surfaceProvider
                 provider.unbindAll()
-                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview)
+
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = cameraPreview.surfaceProvider
+                }
+                val analysis = ImageAnalysis.Builder()
+                    .setTargetResolution(Size(640, 480))
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+
+                val executor = Executors.newSingleThreadExecutor()
+                analysisExecutor = executor
+                executor.execute {
+                    try {
+                        val model = RfdetrOnnxModel(applicationContext)
+                        onnxModel = model
+                        val analyzer = WrapVisionFrameAnalyzer(model) { message ->
+                            runOnUiThread {
+                                if (cameraScreen.visibility == View.VISIBLE) {
+                                    modeStatus.text = message
+                                }
+                            }
+                        }
+                        analysis.setAnalyzer(executor, analyzer)
+                        runOnUiThread {
+                            try {
+                                provider.bindToLifecycle(
+                                    this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis
+                                )
+                                Toast.makeText(
+                                    this, "ONNX-модель загружена, анализ кадров запущен",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } catch (bindError: Exception) {
+                                Toast.makeText(
+                                    this, "Ошибка подключения камеры: ${bindError.message}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                returnHome()
+                            }
+                        }
+                    } catch (modelError: Exception) {
+                        runOnUiThread {
+                            Toast.makeText(
+                                this, "Не удалось загрузить ONNX: ${modelError.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            returnHome()
+                        }
+                    }
+                }
             } catch (e: Exception) {
                 Toast.makeText(this, "Не удалось запустить камеру: ${e.message}", Toast.LENGTH_LONG).show()
                 returnHome()
@@ -224,9 +277,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun returnHome() {
         cameraProvider?.unbindAll()
+        analysisExecutor?.execute {
+            try { onnxModel?.close() } catch (_: Exception) { }
+            onnxModel = null
+        }
+        analysisExecutor?.shutdown()
+        analysisExecutor = null
         cameraPreview.visibility = View.GONE
         cameraScreen.visibility = View.GONE
         homeScreen.visibility = View.VISIBLE
+        updateModeButtons()
     }
 
     private fun readSampleColor(uri: Uri) {
@@ -280,6 +340,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         cameraProvider?.unbindAll()
+        try { onnxModel?.close() } catch (_: Exception) { }
+        analysisExecutor?.shutdown()
         super.onDestroy()
     }
 
