@@ -53,8 +53,10 @@ object WrapVisionClassMap {
     fun classNameOrNull(channel: Int): String? =
         classNames.getOrNull(channel)
 
-    fun shouldApplyWrap(channel: Int, wholeBodyMode: Boolean): Boolean {
+    fun shouldApplyWrap(channel: Int, wholeBodyMode: Boolean, selectedPartClass: String? = null): Boolean {
         val name = classNameOrNull(channel) ?: return false
-        return if (wholeBodyMode) name in bodyPanelClasses else name != "object"
+        if (name !in bodyPanelClasses) return false
+        if (wholeBodyMode) return true
+        return selectedPartClass == null || name == selectedPartClass
     }
 }
