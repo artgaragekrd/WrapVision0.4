@@ -20,6 +20,18 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v4
 
+      - name: Download trained ONNX model from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p github/workflows/app/src/main/assets
+          gh release download wrapvision-model-v1 \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "wrapvision_seg_nano_fp32.onnx" \
+            --dir github/workflows/app/src/main/assets
+          test -s github/workflows/app/src/main/assets/wrapvision_seg_nano_fp32.onnx
+          ls -lh github/workflows/app/src/main/assets/wrapvision_seg_nano_fp32.onnx
+
       - name: Set up Java 17
         uses: actions/setup-java@v5
         with:
